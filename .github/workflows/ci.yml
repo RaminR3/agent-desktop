@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -S warning bin/agent-desktop install.sh examples/*.sh
+      - uses: astral-sh/setup-uv@v6
+      - name: ruff
+        run: uvx ruff check agent_desktop_mcp.py tests examples
+
+  smoke:
+    name: install + smoke test (${{ matrix.os }})
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.sh (non-interactive, includes its own self-test)
+        run: ./install.sh --yes --no-register
+      - name: doctor
+        run: ./bin/agent-desktop doctor
+      - name: smoke test
+        run: .venv/bin/python tests/smoke_test.py
+      - name: examples
+        run: |
+          ./examples/01_hello_desktop.sh
+          .venv/bin/python examples/02_mcp_basics.py
+          ./examples/04_two_desktops.sh
+          AGENT_DISPLAY_NUM=95 ./bin/agent-desktop stop
+          AGENT_DISPLAY_NUM=96 ./bin/agent-desktop stop
+          ./bin/agent-desktop stop
+      - name: upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ matrix.os }}
+          path: examples/output/
+          if-no-files-found: ignore
+      - name: logs on failure
+        if: failure()
+        run: ./bin/agent-desktop logs 50 || true

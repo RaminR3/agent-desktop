@@ -1,0 +1,57 @@
+name: Bug report
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time! Please check the [Troubleshooting](../blob/main/README.md#troubleshooting)
+        section and existing issues first. **Remove anything private** (paths, usernames, URLs) from logs.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, what happened instead?
+      placeholder: |
+        I ran `agent-desktop browser https://example.com` and ...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. agent-desktop start
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `agent-desktop doctor`
+      description: Shows your distro, session type, installed tools and versions.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output of `agent-desktop logs 50`, and the MCP error message if the problem is in a tool call.
+      render: text
+  - type: dropdown
+    id: client
+    attributes:
+      label: How do you use it?
+      options:
+        - Claude Code (terminal)
+        - Claude Code (VS Code / JetBrains extension)
+        - Another MCP client
+        - Only the agent-desktop command / scripts
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: App involved (if any)
+      placeholder: "e.g. Firefox 133 (snap), LibreOffice 24.2 (deb)"

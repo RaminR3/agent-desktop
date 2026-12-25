@@ -1,0 +1,21 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Local Claude Code / MCP config (contains absolute paths of your machine)
+.mcp.json
+.claude/
+
+# Runtime output
+*.log
+/shots/
+examples/output/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Tool caches
+.ruff_cache/

@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# agent-desktop: a separate, headless X desktop for AI agents.
+# Your own screen, mouse and keyboard are never touched.
+# https://github.com/OWNER/agent-desktop  (see README.md)
+set -euo pipefail
+
+VERSION="0.1.0"
+
+# ---------------------------------------------------------------- settings
+NUM="${AGENT_DISPLAY_NUM:-99}"                  # agent display -> :99
+GEOM="${AGENT_GEOMETRY:-1280x800}"              # screen size the agent sees
+VNC_PORT="${AGENT_VNC_PORT:-$((5900 + NUM))}"   # localhost-only VNC port
+BG_COLOR="${AGENT_BG_COLOR:-#2b3a4a}"
+USER_DISPLAY="${DISPLAY:-:0}"                   # YOUR screen, captured before the agent env is loaded
+USER_DBUS="${DBUS_SESSION_BUS_ADDRESS:-}"
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+# Runtime state lives in a tmpfs that is wiped on reboot, one folder per display.
+# (MCP clients often start us with a trimmed environment, so do not rely on XDG_RUNTIME_DIR alone.)
+_rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; [[ -d "$_rt" && -w "$_rt" ]] || _rt="/tmp/agent-desktop-$(id -u)"
+RUN="${AGENT_RUN_DIR:-$_rt/agent-desktop/$NUM}"
+ENVF="$RUN/env"
+
+[[ "$NUM" =~ ^[0-9]+$ ]] || { echo "AGENT_DISPLAY_NUM must be a number" >&2; exit 2; }
+[[ "$GEOM" =~ ^[0-9]+x[0-9]+$ ]] || { echo "AGENT_GEOMETRY must look like 1280x800" >&2; exit 2; }
+
+# ---------------------------------------------------------------- process helpers
+# A pid file holds "<pid> <start-time>" so a pid reused after a crash/reboot is not mistaken for ours.
+_starttime() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
+_mkpid() { echo "$2 $(_starttime "$2")" >"$RUN/$1.pid"; }
+_pid() { [[ -f "$RUN/$1.pid" ]] && awk '{print $1}' "$RUN/$1.pid"; }
+alive() {
+  [[ -f "$RUN/$1.pid" ]] || return 1
+  local pid st; read -r pid st <"$RUN/$1.pid" || return 1
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && [[ "$(_starttime "$pid")" == "$st" ]]
+}
+spawn() { local name=$1; shift; "$@" >"$RUN/$name.log" 2>&1 & _mkpid "$name" $!; }
+stopit() {
+  if alive "$1"; then
+    local pid; pid=$(_pid "$1"); kill "$pid" 2>/dev/null || true
+    for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$RUN/$1.pid"
+}
+need() { command -v "$1" >/dev/null || { echo "missing '$1' - run ./install.sh (or: agent-desktop doctor)" >&2; exit 1; }; }
+loadenv() {
+  alive xvfb && [[ -f "$ENVF" ]] || { echo "agent desktop :$NUM is not running (run: agent-desktop start)" >&2; exit 1; }
+  set -a
+  # shellcheck source=/dev/null
+  . "$ENVF"
+  set +a
+}
+
+# ---------------------------------------------------------------- commands
+start() {
+  mkdir -p "$RUN"; chmod 700 "$RUN"
+  if alive xvfb; then echo "already running on :$NUM"; return; fi
+  stop >/dev/null 2>&1 || true   # clean up leftovers from a crash
+  need Xvfb; need xdpyinfo; need dbus-daemon
+  if xdpyinfo -display ":$NUM" >/dev/null 2>&1; then
+    echo "display :$NUM is already used by another X server; pick another: AGENT_DISPLAY_NUM=98 agent-desktop start" >&2; exit 1
+  fi
+
+  # 1. the virtual screen (-noreset: keep state when the last app closes)
+  spawn xvfb Xvfb ":$NUM" -screen 0 "${GEOM}x24" -nolisten tcp -dpi 96 -noreset
+  for _ in $(seq 100); do xdpyinfo -display ":$NUM" >/dev/null 2>&1 && break; sleep 0.1; done
+  xdpyinfo -display ":$NUM" >/dev/null 2>&1 || { echo "Xvfb failed to start, see $RUN/xvfb.log" >&2; stopit xvfb; exit 1; }
+
+  # 2. a private D-Bus session bus, so dialogs, notifications and single-instance apps stay here.
+  #    Curated service list: everything except the keyring. The agent must not reach your saved
+  #    passwords, and a second gnome-keyring on this bus would hang app start-up for 25 s.
+  local sdir="$RUN/dbus/services" f
+  rm -rf "$RUN/dbus"; mkdir -p "$sdir"
+  for f in /usr/share/dbus-1/services/*.service /usr/local/share/dbus-1/services/*.service; do
+    [[ -e "$f" ]] || continue
+    grep -qE '^Name=(org\.freedesktop\.secrets|org\.gnome\.keyring.*|org\.freedesktop\.impl\.portal\.Secret)$' "$f" && continue
+    ln -s "$f" "$sdir/"
+  done
+  sed "s|<standard_session_servicedirs */>|<servicedir>$sdir</servicedir>|" /usr/share/dbus-1/session.conf >"$RUN/dbus/session.conf"
+  #    IMPORTANT: start it with the *agent* environment. Services the bus auto-starts (portals,
+  #    file dialogs, gvfs) inherit this env; with yours they would open on your screen.
+  local addr dpid
+  { read -r addr; read -r dpid; } < <(env -u WAYLAND_DISPLAY DISPLAY=":$NUM" \
+      XDG_CURRENT_DESKTOP=openbox XDG_SESSION_DESKTOP=openbox DESKTOP_SESSION=openbox \
+      GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb \
+      dbus-daemon --config-file="$RUN/dbus/session.conf" --fork --print-address=1 --print-pid=1)
+  _mkpid dbus "$dpid"
+
+  # 3. silent audio sink, so agent apps never play through your speakers (optional)
+  local sink=""
+  if command -v pactl >/dev/null && pactl info >/dev/null 2>&1; then
+    sink="agent_null_$NUM"
+    pactl list short sinks 2>/dev/null | grep -q "$sink" || \
+      pactl load-module module-null-sink sink_name="$sink" \
+        sink_properties=device.description="AgentDesktop$NUM" >"$RUN/pulse.module" 2>/dev/null || sink=""
+  fi
+
+  cat >"$ENVF" <<ENV
+DISPLAY=:$NUM
+DBUS_SESSION_BUS_ADDRESS=$addr
+PULSE_SINK=$sink
+XDG_CURRENT_DESKTOP=openbox
+XDG_SESSION_DESKTOP=openbox
+DESKTOP_SESSION=openbox
+XDG_SESSION_TYPE=x11
+GDK_BACKEND=x11
+QT_QPA_PLATFORM=xcb
+MOZ_ENABLE_WAYLAND=0
+AGENT_GEOMETRY=$GEOM
+AGENT_RUN_DIR=$RUN
+ENV
+
+  # 4. window manager (title bars, focus, dialogs on top)
+  loadenv
+  unset WAYLAND_DISPLAY
+  if command -v openbox >/dev/null; then
+    # one virtual desktop only: openbox switches desktops when you scroll on the background,
+    # which makes every window "disappear" for an agent that scrolled in the wrong place
+    local obargs=()
+    if [[ -f /etc/xdg/openbox/rc.xml ]]; then
+      sed 's|<number>[0-9]*</number>|<number>1</number>|' /etc/xdg/openbox/rc.xml >"$RUN/openbox-rc.xml"
+      obargs=(--config-file "$RUN/openbox-rc.xml")
+    fi
+    spawn wm openbox "${obargs[@]}"
+    # wait until openbox owns the screen, otherwise windows opened right away stay unmapped
+    for _ in $(seq 50); do xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && break; sleep 0.1; done
+    sleep 0.3
+  else
+    echo "warning: openbox not installed - windows will have no title bars or focus handling" >&2
+  fi
+  xsetroot -solid "$BG_COLOR" 2>/dev/null || true
+  echo "agent desktop up on :$NUM ($GEOM)"
+}
+
+stop() {
+  stopit viewer; stopit vnc; stopit wm
+  stopit dbus
+  if [[ -s "$RUN/pulse.module" ]]; then pactl unload-module "$(cat "$RUN/pulse.module")" 2>/dev/null || true; fi
+  rm -f "$RUN/pulse.module"
+  stopit xvfb; rm -f "$ENVF"
+  echo "agent desktop :$NUM stopped"
+}
+
+status() {
+  local c
+  echo "display :$NUM  size $GEOM  state $RUN"
+  for c in xvfb wm dbus vnc viewer; do
+    printf "  %-7s %s\n" "$c" "$(alive "$c" && echo "running (pid $(_pid "$c"))" || echo stopped)"
+  done
+  alive xvfb
+}
+
+ensure() { alive xvfb && [[ -f "$ENVF" ]] || start >&2; cat "$ENVF"; }  # used by the MCP server
+
+shot() {  # shot [file.png] -> prints the path
+  loadenv; need ffmpeg
+  local out="${1:-$RUN/shot.png}"
+  ffmpeg -loglevel error -y -f x11grab -draw_mouse 1 -video_size "$GEOM" -i "$DISPLAY" -frames:v 1 "$out"
+  echo "$out"
+}
+
+view() {  # serve the agent screen over VNC, reachable from this machine only
+  loadenv; need x11vnc
+  alive vnc || spawn vnc x11vnc -display "$DISPLAY" -localhost -rfbport "$VNC_PORT" -forever -shared -nopw -quiet
+  for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$VNC_PORT") 2>/dev/null && break; sleep 0.1; done
+  echo "VNC: localhost:$VNC_PORT  (any VNC viewer, e.g. Remmina)"
+}
+
+watch() {  # watch [--control] -> open a VNC viewer window on YOUR screen
+  view >/dev/null
+  local opts=(-viewonly) mode="view-only (your clicks do not reach the agent)"
+  [[ "${1:-}" == "--control" ]] && { opts=(); mode="CONTROL (your mouse/keyboard act on the agent desktop)"; }
+  stopit viewer
+  local viewer
+  if command -v xtightvncviewer >/dev/null; then
+    viewer=(xtightvncviewer "${opts[@]}" -encodings "copyrect tight hextile raw" "localhost::$VNC_PORT")
+  elif command -v vncviewer >/dev/null; then
+    viewer=(vncviewer "${opts[@]}" "localhost::$VNC_PORT")
+  else
+    echo "no VNC viewer found: sudo apt install xtightvncviewer   (or connect Remmina to localhost:$VNC_PORT)" >&2; exit 1
+  fi
+  DISPLAY="$USER_DISPLAY" DBUS_SESSION_BUS_ADDRESS="$USER_DBUS" spawn viewer "${viewer[@]}"
+  echo "viewer opened on $USER_DISPLAY, $mode"
+}
+
+# --- snap support ------------------------------------------------------------
+# Snap apps (Ubuntu's default Firefox, Chromium, ...) refuse to start unless snapd can
+# put them in a systemd "snap.<name>.<app>-<uuid>.scope". snapd asks systemd over the
+# session bus, which on the agent desktop is our private bus (no systemd there).
+# So we create that scope ourselves via your user bus, then hand the app the agent bus.
+snap_of() {  # prints "<snap>.<app>" if $1 is a snap command, else fails
+  local p n; p=$(command -v "$1" 2>/dev/null) || return 1
+  if [[ "$p" == /snap/bin/* ]]; then n=${p#/snap/bin/}
+  elif [[ -f "$p" ]] && head -c2 "$p" | grep -q '#!' && n=$(grep -o 'exec /snap/bin/[A-Za-z0-9._-]*' "$p" | head -1) && [[ -n "$n" ]]; then n=${n#exec /snap/bin/}
+  else return 1; fi
+  [[ "$n" == *.* ]] && echo "$n" || echo "$n.$n"
+}
+LAUNCH=()
+build_launch() {  # sets LAUNCH=(...) to start "$@" on the agent desktop (after loadenv)
+  local sa
+  if sa=$(snap_of "$1") && command -v systemd-run >/dev/null; then
+    LAUNCH=(env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+            systemd-run --user --scope --quiet --collect
+            --unit="snap.${sa%%.*}.${sa#*.}-$(cat /proc/sys/kernel/random/uuid).scope"
+            -- env DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" "$@")
+  else
+    LAUNCH=("$@")
+  fi
+}
+
+run() {  # run <cmd...> -> start an app on the agent desktop, detached; prints its pid
+  [[ $# -gt 0 ]] || { echo "usage: agent-desktop run <command> [args...]" >&2; exit 2; }
+  [[ "$1" == "--" ]] && shift
+  loadenv; unset WAYLAND_DISPLAY
+  command -v "$1" >/dev/null || { echo "command not found: $1" >&2; exit 127; }
+  build_launch "$@"
+  echo "=== $(date '+%F %T') $*" >>"$RUN/apps.log"
+  setsid "${LAUNCH[@]}" >>"$RUN/apps.log" 2>&1 </dev/null & echo "started pid $!"
+}
+
+browser() {  # browser [url] -> a browser with its own profile (never touches yours)
+  local url="${1:-about:blank}" b="${AGENT_BROWSER:-}" prof sa
+  if [[ -z "$b" ]]; then
+    for b in firefox google-chrome chromium chromium-browser brave-browser ""; do
+      [[ -n "$b" ]] && command -v "$b" >/dev/null && break
+    done
+  fi
+  [[ -n "$b" ]] || { echo "no browser found (install firefox, google-chrome or chromium), or set AGENT_BROWSER" >&2; exit 1; }
+  # snaps can only read ~/snap/<name>/..., not hidden folders in your home
+  if sa=$(snap_of "$b"); then prof="$HOME/snap/${sa%%.*}/common/agent-desktop-profile"
+  else prof="$HOME/.local/share/agent-desktop/$(basename "$b")-profile"; fi
+  mkdir -p "$prof"
+  case "$(basename "$b")" in
+    firefox*)
+      [[ -f "$prof/user.js" ]] || cat >"$prof/user.js" <<'JS'
+// agent-desktop: quiet first start, no default-browser nags
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("datareporting.policy.firstRunURL", "");
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("browser.tabs.warnOnClose", false);
+user_pref("browser.sessionstore.resume_from_crash", false);
+JS
+      run "$b" --no-remote --new-instance --profile "$prof" "$url" ;;
+    *)
+      run "$b" --user-data-dir="$prof" --no-first-run --no-default-browser-check --password-store=basic "$url" ;;
+  esac
+}
+
+exec_() {  # exec <cmd...> -> run in the foreground with the agent environment
+  [[ $# -gt 0 ]] || { echo "usage: agent-desktop exec <command> [args...]" >&2; exit 2; }
+  loadenv; unset WAYLAND_DISPLAY; exec "$@"
+}
+
+logs() { ls -1 "$RUN"/*.log 2>/dev/null | while read -r f; do echo "== $f"; tail -n "${1:-20}" "$f"; done; }
+
+doctor() {  # check everything a bug report needs
+  local ok=0 t
+  echo "agent-desktop $VERSION   root: $ROOT"
+  echo "os:       $( (. /etc/os-release && echo "$PRETTY_NAME") 2>/dev/null || uname -s)"
+  echo "kernel:   $(uname -r)"
+  echo "session:  ${XDG_SESSION_TYPE:-?}  desktop: ${XDG_CURRENT_DESKTOP:-?}  your DISPLAY: ${DISPLAY:-unset}  WAYLAND_DISPLAY: ${WAYLAND_DISPLAY:-unset}"
+  echo "settings: display :$NUM  geometry $GEOM  vnc port $VNC_PORT"
+  echo "required tools:"
+  for t in Xvfb xdpyinfo xprop dbus-daemon xdotool ffmpeg openbox xsetroot; do
+    if command -v "$t" >/dev/null; then printf "  ok      %s\n" "$t"; else printf "  MISSING %s\n" "$t"; ok=1; fi
+  done
+  echo "optional tools:"
+  for t in x11vnc xtightvncviewer pactl xterm xcalc; do
+    printf "  %-7s %s\n" "$(command -v "$t" >/dev/null && echo ok || echo -)" "$t"
+  done
+  echo "python:   $("$ROOT/.venv/bin/python" -c 'import sys,importlib.metadata as m;print(sys.version.split()[0],"mcp",m.version("mcp"))' 2>/dev/null || echo 'venv missing - run ./install.sh')"
+  echo "desktop:"; status | sed 's/^/  /' || true
+  return $ok
+}
+
+usage() {
+  cat <<EOF
+agent-desktop $VERSION - a separate virtual desktop for AI agents (your screen stays yours)
+
+usage: agent-desktop <command>
+  start               start the agent desktop (Xvfb + openbox + private D-Bus)
+  stop | restart      stop / restart it (apps on it are closed)
+  status              show what is running
+  watch [--control]   open a viewer window on your screen (view-only by default)
+  view                only start the VNC server (localhost:$VNC_PORT)
+  shot [file.png]     save a screenshot of the agent desktop
+  run <cmd...>        open an app on the agent desktop, e.g. agent-desktop run xterm
+  browser [url]       open a browser there with its own profile (firefox/chrome/chromium)
+  exec <cmd...>       run a command in the foreground with the agent environment
+  env                 print the agent environment (DISPLAY etc.)
+  logs [n]            show the last n lines of every log
+  doctor              check dependencies and state (paste this into bug reports)
+
+environment: AGENT_DISPLAY_NUM (99)  AGENT_GEOMETRY (1280x800)  AGENT_VNC_PORT (5900+num)  AGENT_BROWSER
+EOF
+}
+
+case "${1:-}" in
+  start) start ;; stop) stop ;; restart) stop >/dev/null; start ;; status) status ;;
+  ensure) ensure ;; shot) shift; shot "$@" ;; view) view ;; watch) shift; watch "$@" ;;
+  run) shift; run "$@" ;; browser) shift; browser "$@" ;; exec) shift; exec_ "$@" ;; env) loadenv; cat "$ENVF" ;;
+  logs) shift; logs "$@" ;; doctor) doctor ;; version|--version|-V) echo "$VERSION" ;;
+  help|-h|--help|"") usage ;;
+  *) echo "unknown command: $1" >&2; usage >&2; exit 2 ;;
+esac

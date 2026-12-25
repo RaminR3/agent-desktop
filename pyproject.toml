@@ -1,0 +1,7 @@
+# Tool settings only - agent-desktop is installed with ./install.sh, not with pip.
+[tool.ruff]
+line-length = 130
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
